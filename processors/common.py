@@ -1,50 +1,50 @@
-"""Funções comuns: leitura de planilhas Domínio Sistemas (xls/xlsx),
-desfazer mesclagens, detectar cabeçalhos e extrair dados de forma
-posicional (respeitando a coluna real, sem comprimir).
+"""Funções comuns aos processadores de planilhas do Domínio Sistemas.
 
-Por que detectar cabeçalhos por coluna em vez de extrair "linhas úteis"?
-=======================================================================
-O Domínio Sistemas exporta planilhas com muitas colunas vazias e
-mesclagens. Versões anteriores do app *comprimiam* colunas vazias e
-adivinhavam o significado de cada célula pela ordem dela na linha. Isso
-funcionou enquanto todas as linhas tinham o MESMO conjunto de campos
-preenchidos – mas quebra completamente se o usuário abrir a planilha
-no Excel/LibreOffice, salvar de novo, ou simplesmente apagar uma data
-(o que faz a coluna sumir de algumas linhas, mudando a ordem percebida).
-
-A nova estratégia é:
-  1) ler todas as células (sem desfazer merges agressivamente);
-  2) achar a linha que parece ser o cabeçalho da tabela ("Nome",
-     "Início", "Fim", etc.);
-  3) memorizar o ÍNDICE DA COLUNA de cada rótulo conhecido;
-  4) ler cada linha de dados *direto pelas colunas memorizadas* –
-     a data Fim ficar vazia continua perfeitamente reconhecível, pois
-     a coluna está lá, só sem valor.
+Contém:
+  * Leitura tolerante de .xls (BIFF antigo, malformado) e .xlsx.
+  * Detecção do cabeçalho da tabela (por sinônimos), retornando INTERVALOS
+    de coluna — imprescindível quando o Domínio usa mesclagens diferentes
+    das linhas de dados.
+  * Conversores de data que ACEITAM serial Excel (arquivos abertos/salvos
+    pelo Excel/LibreOffice viram números seriais).
+  * Detecção automática do tipo do relatório.
+  * Detecção da "data de emissão" do relatório para inferir o período
+    vigente (usado no filtro de Afastamentos: dia 20 do mês anterior até
+    o último dia do mês vigente).
 """
 from __future__ import annotations
 
+import calendar
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import unicodedata
-from datetime import datetime, date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import openpyxl
 
 
-# Excel epoch: 1899-12-30 (compatibilidade com bug do ano 1900)
+# Epoch do Excel (1899-12-30 devido ao bug do 1900)
 _EXCEL_EPOCH = datetime(1899, 12, 30)
 
 
+# ============================================================================
+# Conversão de valores
+# ============================================================================
+
+
 def to_date(v) -> Optional[date]:
-    """Converte valor de célula para datetime.date, aceitando:
-      * datetime/date já nativos;
-      * strings em formato "DD/MM/AAAA" ou "AAAA-MM-DD";
-      * números (int/float) interpretados como serial Excel
-        (caso comum quando o usuário abre e salva no Excel).
+    """Converte um valor arbitrário para ``datetime.date``.
+
+    Suporta:
+      * ``datetime`` / ``date`` já nativos;
+      * strings ``"DD/MM/AAAA"``, ``"AAAA-MM-DD"``, ``"DD-MM-AAAA"``;
+      * números (int/float) tratados como *serial* Excel — ocorre quando o
+        usuário abre a planilha do Domínio no Excel e salva de novo.
     """
     if v is None:
         return None
@@ -53,9 +53,9 @@ def to_date(v) -> Optional[date]:
     if isinstance(v, date):
         return v
     if isinstance(v, (int, float)):
-        if isinstance(v, float) and (v != v):  # NaN
+        if isinstance(v, float) and v != v:  # NaN
             return None
-        if v < 60 or v > 80000:  # fora de uma faixa razável
+        if v < 60 or v > 80000:
             return None
         try:
             return (_EXCEL_EPOCH + timedelta(days=float(v))).date()
@@ -72,13 +72,21 @@ def to_date(v) -> Optional[date]:
     return None
 
 
-# =====================================================================
+def to_datetime(v) -> Optional[datetime]:
+    """Como ``to_date``, mas devolve ``datetime`` para armazenar em xlsx com
+    format ``DD/MM/YYYY``."""
+    d = to_date(v)
+    if d is None:
+        return None
+    return datetime(d.year, d.month, d.day)
+
+
+# ============================================================================
 # Leitura .xls / .xlsx
-# =====================================================================
+# ============================================================================
 
 
 def _try_xlrd(src_path: str) -> Optional[openpyxl.Workbook]:
-    """Tenta abrir .xls antigo com xlrd<2."""
     try:
         import xlrd  # type: ignore
     except ImportError:
@@ -109,7 +117,6 @@ def _try_xlrd(src_path: str) -> Optional[openpyxl.Workbook]:
 
 
 def _try_libreoffice(src_path: str) -> Optional[openpyxl.Workbook]:
-    """Converte .xls -> .xlsx via LibreOffice headless."""
     soffice = shutil.which("soffice") or shutil.which("libreoffice")
     if not soffice:
         return None
@@ -135,7 +142,7 @@ def _try_libreoffice(src_path: str) -> Optional[openpyxl.Workbook]:
 
 
 def carregar_workbook(src_path: str) -> openpyxl.Workbook:
-    """Abre um .xls / .xlsx tentando os três caminhos disponíveis."""
+    """Abre um .xls / .xlsx tentando 3 caminhos: openpyxl, xlrd<2, libreoffice."""
     ext = Path(src_path).suffix.lower()
     if ext == ".xlsx":
         try:
@@ -152,25 +159,17 @@ def carregar_workbook(src_path: str) -> openpyxl.Workbook:
         return wb
     raise RuntimeError(
         f"Não foi possível ler '{Path(src_path).name}'. "
-        "Tente abrir o arquivo no Excel e salvar novamente como .xlsx, "
-        "depois faça upload aqui."
+        "Abra o arquivo no Excel e salve novamente como .xlsx, depois refaça upload."
     )
 
 
-# =====================================================================
-# Detecção de cabeçalhos e leitura posicional
-# =====================================================================
-
-
-def desfazer_merges(ws) -> None:
-    """Desfaz todas as mesclagens. O valor permanece somente na 1ª
-    célula da mesclagem original (as outras ficam vazias)."""
-    for rng in list(ws.merged_cells.ranges):
-        ws.unmerge_cells(str(rng))
+# ============================================================================
+# Utilidades textuais
+# ============================================================================
 
 
 def _norm(s) -> str:
-    """Normaliza texto: minúsculas, sem acento, sem espaços extras."""
+    """Minúscula, sem acento, sem espaços extras."""
     if s is None:
         return ""
     if not isinstance(s, str):
@@ -180,98 +179,37 @@ def _norm(s) -> str:
     return s.strip().lower()
 
 
-def encontrar_cabecalho(
-    ws,
-    rotulos_obrigatorios: List[str],
-    max_linhas: int = 30,
-) -> Optional[Dict[str, int]]:
-    """Procura a linha que contém TODOS os rótulos obrigatórios e devolve
-    um mapa {rotulo_normalizado: numero_da_coluna_1indexed}.
-
-    Retorna None se não encontrou.
-    """
-    alvos = [_norm(r) for r in rotulos_obrigatorios]
-    for r in range(1, min(max_linhas, ws.max_row) + 1):
-        encontrados: Dict[str, int] = {}
-        for c in range(1, ws.max_column + 1):
-            v = ws.cell(row=r, column=c).value
-            nv = _norm(v)
-            if not nv:
-                continue
-            for alvo in alvos:
-                if alvo in encontrados:
-                    continue
-                # Aceita "Fim" mesmo que venha como "Fim " (com espaço).
-                # E "Nome" pode ser "Nome do empregado" / "Empregado".
-                if nv == alvo or nv.startswith(alvo):
-                    encontrados[alvo] = c
-                    break
-        if all(a in encontrados for a in alvos):
-            return encontrados
-    return None
+def desfazer_merges(ws) -> None:
+    """Desfaz todas as mesclagens. O valor permanece só na 1ª célula."""
+    for rng in list(ws.merged_cells.ranges):
+        ws.unmerge_cells(str(rng))
 
 
-def encontrar_cabecalho_flex(
-    ws,
-    grupos_sinonimos: List[List[str]],
-    max_linhas: int = 30,
-) -> Optional[Dict[str, int]]:
-    """Variante mais flexível: cada "campo" é definido por uma LISTA de
-    sinônimos. O primeiro sinônimo encontrado em uma célula passa a ser
-    o representante do campo.
-
-    Devolve {primeiro_sinonimo_normalizado_do_grupo: coluna}.
-    """
-    grupos_norm = [[_norm(s) for s in g] for g in grupos_sinonimos]
-    for r in range(1, min(max_linhas, ws.max_row) + 1):
-        achados: Dict[str, int] = {}
-        usados = set()
-        for c in range(1, ws.max_column + 1):
-            v = ws.cell(row=r, column=c).value
-            nv = _norm(v)
-            if not nv:
-                continue
-            for grupo in grupos_norm:
-                chave = grupo[0]
-                if chave in achados:
-                    continue
-                if c in usados:
-                    continue
-                # Casa se a célula bate exatamente OU começa com um sinônimo
-                if any(nv == s or nv.startswith(s) for s in grupo):
-                    achados[chave] = c
-                    usados.add(c)
-                    break
-        # Considera achado quando TODOS os grupos foram resolvidos
-        if len(achados) == len(grupos_norm):
-            return achados
-    return None
+# ============================================================================
+# Detecção do cabeçalho e leitura por INTERVALOS de coluna
+# ============================================================================
 
 
 def encontrar_cabecalho_intervalos(
     ws,
     grupos_sinonimos: List[List[str]],
-    max_linhas: int = 30,
-) -> Optional[Dict[str, tuple]]:
-    """Igual a encontrar_cabecalho_flex, mas devolve para cada campo o
-    INTERVALO de colunas (col_min, col_max) que originalmente formava a
-    mesclagem do rótulo no cabeçalho. Essencial em relatórios do
-    Domínio em que o cabeçalho está mesclado por várias colunas e os
-    valores dos dados caem em UMA das colunas do intervalo (mas não
-    necessariamente na primeira).
+    max_linhas: int = 40,
+) -> Optional[Dict[str, Tuple[int, int]]]:
+    """Procura a primeira linha nas ``max_linhas`` iniciais em que **todos**
+    os grupos de sinônimos aparecem. Devolve um dicionário mapeando o
+    primeiro sinônimo NORMALIZADO de cada grupo para o intervalo
+    ``(coluna_min, coluna_max)`` da mesclagem original (ou ``(c, c)`` caso
+    a célula do cabeçalho não estivesse mesclada).
 
-    Pre-requisito: ws AINDA tem suas mesclagens (chame ANTES de
-    desfazer_merges).
+    Chame **ANTES** de ``desfazer_merges(ws)``.
     """
-    # Mapeia coluna inicial -> (col_min, col_max) das mesclagens da linha
     grupos_norm = [[_norm(s) for s in g] for g in grupos_sinonimos]
-    # Indexa mesclagens por (linha_inicio, coluna_inicio)
-    merges_por_topo: dict = {}
+    merges_por_topo: Dict[Tuple[int, int], Tuple[int, int]] = {}
     for rng in ws.merged_cells.ranges:
         merges_por_topo[(rng.min_row, rng.min_col)] = (rng.min_col, rng.max_col)
 
     for r in range(1, min(max_linhas, ws.max_row) + 1):
-        achados: Dict[str, tuple] = {}
+        achados: Dict[str, Tuple[int, int]] = {}
         usados = set()
         for c in range(1, ws.max_column + 1):
             v = ws.cell(row=r, column=c).value
@@ -281,9 +219,7 @@ def encontrar_cabecalho_intervalos(
             intervalo = merges_por_topo.get((r, c), (c, c))
             for grupo in grupos_norm:
                 chave = grupo[0]
-                if chave in achados:
-                    continue
-                if c in usados:
+                if chave in achados or c in usados:
                     continue
                 if any(nv == s or nv.startswith(s) for s in grupo):
                     achados[chave] = intervalo
@@ -294,10 +230,8 @@ def encontrar_cabecalho_intervalos(
     return None
 
 
-def valor_em_intervalo(ws, row: int, intervalo: tuple):
-    """Lê a primeira célula NÃO vazia entre intervalo[0] e intervalo[1]
-    na linha indicada. Retorna None se todas estiverem vazias.
-    """
+def valor_em_intervalo(ws, row: int, intervalo: Tuple[int, int]):
+    """Devolve o primeiro valor NÃO vazio das colunas do intervalo."""
     col_min, col_max = intervalo
     for c in range(col_min, col_max + 1):
         v = ws.cell(row=row, column=c).value
@@ -309,23 +243,17 @@ def valor_em_intervalo(ws, row: int, intervalo: tuple):
     return None
 
 
-def eh_linha_vazia(ws, row: int, cols_relevantes: List[int]) -> bool:
-    """True se TODAS as colunas relevantes da linha estão vazias."""
-    for c in cols_relevantes:
-        v = ws.cell(row=row, column=c).value
-        if v is not None and not (isinstance(v, str) and v.strip() == ""):
-            return False
-    return True
+# ============================================================================
+# Ruídos / cabeçalhos que sempre devem ser descartados
+# ============================================================================
 
 
-# Strings que sempre são ruído do Domínio
 _LIXO_NORM = (
     "sistema licenciado",
     "total da rubrica",
     "total da filial",
     "total da empresa",
     "total do servico",
-    "total do servico",  # sem acento
     "total de empregados",
     "empresa:",
     "cnpj:",
@@ -339,15 +267,18 @@ _LIXO_NORM = (
     "calculo:",
     "periodo:",
     "relatorio de",
+    "relacao de",
     "movimentos",
     "servico:",
-    "8792 - dias faltas",
+    "dias faltas",
+    "empregados",
+    "cadastro:",
 )
 
 
 def primeira_celula_eh_lixo(ws, row: int) -> bool:
-    """Inspeciona a primeira célula não vazia da linha. Se começa com um
-    rótulo notório de cabeçalho/totalizador, devolve True."""
+    """Inspeciona a primeira célula não vazia da linha; se começa com
+    algum rótulo notório de cabeçalho/rodapé, devolve True."""
     for c in range(1, ws.max_column + 1):
         v = ws.cell(row=row, column=c).value
         nv = _norm(v)
@@ -357,14 +288,13 @@ def primeira_celula_eh_lixo(ws, row: int) -> bool:
     return False
 
 
-# =====================================================================
-# Detecção do tipo de relatório
-# =====================================================================
+# ============================================================================
+# Detecção do tipo do relatório
+# ============================================================================
 
 
-# Mapeamento tipo -> palavras-chave no título / no cabeçalho
 TIPOS_RELACAO = {
-    "FALTAS":       ["dias faltas", "8792", "movimentos"],
+    "FALTAS":       ["dias faltas", "faltas", "movimentos"],
     "FERIAS":       ["relacao de ferias", "ferias calculadas"],
     "AFASTAMENTOS": ["relacao de afastamentos", "relatorio de afastamentos",
                      "afastamentos no periodo"],
@@ -374,21 +304,112 @@ TIPOS_RELACAO = {
 
 
 def detectar_tipo_relatorio(ws) -> Optional[str]:
-    """Olha as primeiras ~25 linhas em busca de palavras-chave que
-    identifiquem o tipo do relatório. Retorna a chave de TIPOS_RELACAO
-    (uppercase) ou None."""
-    # Concatena todas as células das primeiras linhas
-    texto = []
-    for r in range(1, min(25, ws.max_row) + 1):
+    """Concatena as primeiras 30 linhas em texto único, procura palavras-chave."""
+    texto: List[str] = []
+    for r in range(1, min(30, ws.max_row) + 1):
         for c in range(1, ws.max_column + 1):
             v = ws.cell(row=r, column=c).value
             if v is not None:
                 texto.append(_norm(v))
     texto_full = " ".join(texto)
-    # Ordem importa: RESCISOES tem que ser checado antes de AFASTAMENTOS,
-    # pois ambos contêm a palavra "rescisao"/"afastamento" só uma vez.
+    # Ordem importa: RESCISOES > AVISOS > FERIAS > AFASTAMENTOS > FALTAS.
     for chave in ("RESCISOES", "AVISOS", "FERIAS", "AFASTAMENTOS", "FALTAS"):
         for kw in TIPOS_RELACAO[chave]:
             if kw in texto_full:
                 return chave
     return None
+
+
+# ============================================================================
+# Detecção de datas do relatório
+# ============================================================================
+
+
+_RE_DATA_BR = re.compile(r"(\b\d{1,2}/\d{1,2}/\d{4}\b)")
+
+
+def data_emissao_relatorio(ws) -> Optional[date]:
+    """Procura por 'Data:', 'Emissão:' ou 'Data Emissão:' no início do
+    arquivo e devolve a data como ``date``. Volta ``None`` se nada
+    encontrado. Usada para determinar o "mês vigente" do relatório.
+    """
+    # Percorre as ~10 primeiras linhas
+    for r in range(1, min(15, ws.max_row) + 1):
+        for c in range(1, ws.max_column + 1):
+            v = ws.cell(row=r, column=c).value
+            if v is None:
+                continue
+            nv = _norm(v)
+            # rótulos disparadores
+            gatilho = ("data:" in nv or "emissao:" in nv or
+                       nv.startswith("data ") or nv == "data")
+            if gatilho:
+                # A data pode estar no MESMO valor ou em células vizinhas
+                # (mesma linha, à direita)
+                # 1) tenta extrair do próprio valor
+                m = _RE_DATA_BR.search(str(v))
+                if m:
+                    d = to_date(m.group(1))
+                    if d:
+                        return d
+                # 2) percorre células subsequentes na mesma linha
+                for c2 in range(c + 1, ws.max_column + 1):
+                    v2 = ws.cell(row=r, column=c2).value
+                    if v2 is None:
+                        continue
+                    d = to_date(v2)
+                    if d:
+                        return d
+                    if isinstance(v2, str):
+                        m = _RE_DATA_BR.search(v2)
+                        if m:
+                            d = to_date(m.group(1))
+                            if d:
+                                return d
+    return None
+
+
+def periodo_referencia(
+    data_ref: Optional[date] = None,
+    dia_inicio: int = 20,
+) -> Tuple[date, date]:
+    """Devolve ``(inicio, fim)`` da janela de referência:
+    do ``dia_inicio`` do mês ANTERIOR à ``data_ref`` até o último dia
+    do MÊS de ``data_ref``.
+
+    Se ``data_ref`` for ``None`` usa ``date.today()``.
+
+    Exemplo: para 17/07/2026 e dia_inicio=20 → (20/06/2026, 31/07/2026).
+    """
+    if data_ref is None:
+        data_ref = date.today()
+    ano_atual = data_ref.year
+    mes_atual = data_ref.month
+    if mes_atual == 1:
+        ano_ant = ano_atual - 1
+        mes_ant = 12
+    else:
+        ano_ant = ano_atual
+        mes_ant = mes_atual - 1
+    inicio = date(ano_ant, mes_ant, dia_inicio)
+    ultimo_dia = calendar.monthrange(ano_atual, mes_atual)[1]
+    fim = date(ano_atual, mes_atual, ultimo_dia)
+    return inicio, fim
+
+
+def intersecta_periodo(
+    ini: Optional[date],
+    fim: Optional[date],
+    periodo_ini: date,
+    periodo_fim: date,
+) -> bool:
+    """Verifica se o intervalo ``[ini, fim]`` intersecta o período.
+    ``fim=None`` significa afastamento indeterminado → intersecta se
+    ``ini`` <= período_fim.
+    """
+    if ini is None:
+        return False
+    if fim is None:
+        return ini <= periodo_fim
+    # intersecção não-vazia
+    return not (fim < periodo_ini or ini > periodo_fim)
